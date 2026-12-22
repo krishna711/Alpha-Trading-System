@@ -402,13 +402,25 @@ class UserManager:
     # ---------------- TRADES & PNL SNAPSHOTS ----------------
 
     @staticmethod
-    def get_user_trades(user_id: int) -> List[Dict[str, Any]]:
+    def get_user_trades(user_id: int, symbol: Optional[str] = None, limit: Optional[int] = 100) -> List[Dict[str, Any]]:
         conn = get_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM user_trades WHERE user_id = ? ORDER BY id DESC LIMIT 100;", (user_id,))
-        rows = cur.fetchall()
-        conn.close()
-        return [dict(r) for r in rows]
+        try:
+            cur = conn.cursor()
+            query = "SELECT * FROM user_trades WHERE user_id = ?"
+            params: List[Any] = [user_id]
+            if symbol and symbol.strip() and symbol.strip().upper() != "ALL":
+                query += " AND symbol = ?"
+                params.append(symbol.strip().upper())
+            query += " ORDER BY id DESC"
+            if limit is not None:
+                query += " LIMIT ?"
+                params.append(int(limit))
+            query += ";"
+            cur.execute(query, params)
+            rows = cur.fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
 
     @staticmethod
     def get_user_pnl_history(user_id: int) -> List[Dict[str, Any]]:

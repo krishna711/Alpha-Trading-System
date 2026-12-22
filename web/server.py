@@ -1,5 +1,7 @@
+import io
 import os
 import re
+import csv
 import sys
 import json
 import uvicorn
@@ -329,7 +331,7 @@ def get_user_dashboard(user_id: Optional[int] = None, current_user: Dict[str, An
         },
         'positions': enhanced_positions,
         'stocks': enhanced_stocks,
-        'trades': trades[:20],
+        'trades': trades[:100],
         'chart': {
             'labels': chart_labels[-40:], # Last 40 points for smooth curve
             'data': chart_data[-40:]
@@ -377,6 +379,50 @@ def api_close_position(req: ClosePositionRequest, current_user: Dict[str, Any] =
     if not trade:
         raise HTTPException(status_code=400, detail="Position not found or already closed.")
     return {'status': 'SUCCESS', 'trade': trade}
+
+@app.get("/api/trades/export")
+def api_export_trades(symbol: Optional[str] = None, user_id: Optional[int] = None, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Exports closed trades for the user (all stocks or filtered by symbol) as a downloadable CSV."""
+    target_uid = resolve_target_user_id(current_user, user_id)
+    target_user = UserManager.get_user_by_id(target_uid)
+    if not target_user:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    sym_clean = symbol.strip().upper() if symbol and symbol.strip() and symbol.strip().upper() != "ALL" else None
+    trades = UserManager.get_user_trades(target_uid, symbol=sym_clean, limit=None)
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "Trade ID", "Symbol", "Shares", "Entry Time", "Entry Price",
+        "Exit Time", "Exit Price", "Invested Amount", "PnL", "PnL %",
+        "Exit Reason", "Entry Order ID", "Exit Order ID"
+    ])
+    for t in trades:
+        writer.writerow([
+            t.get('id', ''),
+            t.get('symbol', ''),
+            t.get('shares', ''),
+            t.get('entry_time', ''),
+            t.get('entry_price', ''),
+            t.get('exit_time', ''),
+            t.get('exit_price', ''),
+            t.get('invested_amount', ''),
+            t.get('pnl', ''),
+            t.get('pnl_pct', ''),
+            t.get('exit_reason', ''),
+            t.get('entry_order_id', ''),
+            t.get('exit_order_id', '')
+        ])
+
+    sym_label = sym_clean if sym_clean else "ALL_STOCKS"
+    date_label = datetime.now().strftime('%Y-%m-%d')
+    filename = f"trades_{target_user['username']}_{sym_label}_{date_label}.csv"
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+    )
 
 @app.post("/api/auth/save-dhan")
 def api_save_dhan(req: DhanAuthSettingsRequest, current_user: Dict[str, Any] = Depends(get_current_user)):
@@ -766,10 +812,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
           <!-- RECENT TRADES HISTORY -->
           <div class="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
-            <div class="px-5 py-4 border-b border-slate-800">
+            <div class="px-5 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
               <span class="text-base font-semibold text-white">Recent Trade History</span>
+              <div class="flex items-center gap-2">
+                <select id="tradeSymbolFilter" onchange="renderTradeHistoryTable()" class="bg-slate-950 border border-slate-700 text-xs font-mono rounded-lg px-2.5 py-1.5 text-slate-200 focus:outline-none focus:border-indigo-500">
+                  <option value="ALL">All Stocks</option>
+                </select>
+                <button onclick="exportTradesCsv()" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-indigo-900/70 text-indigo-300 border border-slate-700 hover:border-indigo-700 transition whitespace-nowrap" title="Export Trades as CSV">
+                  ⬇ Export CSV
+                </button>
+              </div>
             </div>
-            <div class="overflow-x-auto max-h-60 custom-scrollbar">
+            <div class="overflow-x-auto max-h-72 custom-scrollbar">
               <table class="w-full text-left text-sm">
                 <thead class="bg-slate-950 text-slate-400 text-xs uppercase tracking-wider sticky top-0">
                   <tr>
@@ -1323,7 +1377,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <tr class="hover:bg-slate-950/50">
               <td class="px-4 py-3 font-bold text-white">${p.symbol}</td>
               <td class="px-4 py-3">${p.shares}</td>
-              <td class="px-4 py-3 font-mono">₹${p.entry_price.toFixed(2)}</td>
+              <td class="px-4 py-3 font-mono whitespace-nowrap">
+                <div>₹${p.entry_price.toFixed(2)}</div>
+                <div class="text-[10px] text-slate-500">${p.entry_time || ''}</div>
+              </td>
               <td class="px-4 py-3 font-mono text-slate-200">₹${p.ltp.toFixed(2)}</td>
               <td class="px-4 py-3 font-mono text-rose-400">₹${p.stop_loss_price.toFixed(2)}</td>
               <td class="px-4 py-3 font-mono ${p.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'} font-semibold">
@@ -1360,30 +1417,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               </div>
             </td>
             <td class="px-4 py-3 text-xs font-mono text-slate-300">${s.sl_mode}</td>
-            <td class="px-4 py-3 text-right">
-              <button onclick="removeStock('${s.symbol}')" class="text-xs text-slate-500 hover:text-rose-400">Remove</button>
+            <td class="px-4 py-3 text-right whitespace-nowrap">
+              <div class="flex items-center justify-end gap-2">
+                <button onclick="exportTradesCsv('${s.symbol}')" class="px-2 py-1 rounded text-[11px] bg-slate-800 hover:bg-indigo-900/70 text-indigo-300 border border-slate-700 hover:border-indigo-700 transition" title="Export ${s.symbol} Trades CSV">⬇ CSV</button>
+                <button onclick="removeStock('${s.symbol}')" class="text-xs text-slate-500 hover:text-rose-400">Remove</button>
+              </div>
             </td>
           </tr>
         `).join('');
 
-        // Trade History
-        const tradesTbody = document.getElementById('tradesTbody');
-        if (dashboardData.trades && dashboardData.trades.length > 0) {
-          tradesTbody.innerHTML = dashboardData.trades.map(t => `
-            <tr class="hover:bg-slate-950/40">
-              <td class="px-4 py-2 font-bold text-white">${t.symbol}</td>
-              <td class="px-4 py-2">${t.shares}</td>
-              <td class="px-4 py-2 text-slate-400">${t.entry_time.split(' ')[0]} @ ₹${t.entry_price.toFixed(2)}</td>
-              <td class="px-4 py-2 text-slate-400">${t.exit_time.split(' ')[0]} @ ₹${t.exit_price.toFixed(2)}</td>
-              <td class="px-4 py-2 font-bold ${t.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
-                ${t.pnl >= 0 ? '+' : ''}₹${t.pnl.toFixed(2)} (${t.pnl_pct.toFixed(2)}%)
-              </td>
-              <td class="px-4 py-2 text-slate-400 text-[11px]">${t.exit_reason}</td>
-            </tr>
-          `).join('');
-        } else {
-          tradesTbody.innerHTML = '<tr><td colspan="6" class="px-4 py-6 text-center text-slate-500 font-sans">No closed trades yet.</td></tr>';
+        // Populate Trade Symbol Filter & Render Trade History
+        const filterEl = document.getElementById('tradeSymbolFilter');
+        if (filterEl) {
+          const prevVal = filterEl.value || 'ALL';
+          const symSet = new Set();
+          (dashboardData.stocks || []).forEach(s => symSet.add(s.symbol));
+          (dashboardData.trades || []).forEach(t => symSet.add(t.symbol));
+          const sortedSyms = Array.from(symSet).sort();
+          filterEl.innerHTML = `<option value="ALL">All Stocks</option>` +
+            sortedSyms.map(sym => `<option value="${sym}">${sym}</option>`).join('');
+          filterEl.value = sortedSyms.includes(prevVal) ? prevVal : 'ALL';
         }
+        renderTradeHistoryTable();
 
         // Update PnL Chart
         updatePnLChart(dashboardData.chart.labels, dashboardData.chart.data);
@@ -1391,6 +1446,40 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } catch (e) {
         console.error("Error rendering user dashboard:", e);
       }
+    }
+
+    function renderTradeHistoryTable() {
+      const tradesTbody = document.getElementById('tradesTbody');
+      const filterEl = document.getElementById('tradeSymbolFilter');
+      const selectedSym = filterEl ? filterEl.value : 'ALL';
+      const allTrades = (dashboardData && dashboardData.trades) ? dashboardData.trades : [];
+      const filtered = selectedSym === 'ALL' ? allTrades : allTrades.filter(t => t.symbol === selectedSym);
+
+      if (filtered.length > 0) {
+        tradesTbody.innerHTML = filtered.map(t => `
+          <tr class="hover:bg-slate-950/40">
+            <td class="px-4 py-2 font-bold text-white whitespace-nowrap">${t.symbol}</td>
+            <td class="px-4 py-2">${t.shares}</td>
+            <td class="px-4 py-2 text-slate-300 whitespace-nowrap">${t.entry_time || ''} <span class="text-slate-500">@</span> ₹${t.entry_price.toFixed(2)}</td>
+            <td class="px-4 py-2 text-slate-300 whitespace-nowrap">${t.exit_time || ''} <span class="text-slate-500">@</span> ₹${t.exit_price.toFixed(2)}</td>
+            <td class="px-4 py-2 font-bold whitespace-nowrap ${t.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
+              ${t.pnl >= 0 ? '+' : ''}₹${t.pnl.toFixed(2)} (${t.pnl_pct.toFixed(2)}%)
+            </td>
+            <td class="px-4 py-2 text-slate-400 text-[11px] whitespace-nowrap">${t.exit_reason}</td>
+          </tr>
+        `).join('');
+      } else {
+        tradesTbody.innerHTML = `<tr><td colspan="6" class="px-4 py-6 text-center text-slate-500 font-sans">No closed trades${selectedSym !== 'ALL' ? ' for ' + selectedSym : ''} yet.</td></tr>`;
+      }
+    }
+
+    function exportTradesCsv(symbolOverride = null) {
+      const filterEl = document.getElementById('tradeSymbolFilter');
+      const sym = symbolOverride || (filterEl ? filterEl.value : 'ALL');
+      const params = new URLSearchParams();
+      if (sym && sym !== 'ALL') params.set('symbol', sym);
+      if (selectedUserId && selectedUserId !== 'ALL') params.set('user_id', selectedUserId);
+      window.location.href = `/api/trades/export?${params.toString()}`;
     }
 
     // --- PNL CHART (CHART.JS) ---
